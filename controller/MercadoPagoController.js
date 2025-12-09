@@ -252,6 +252,78 @@ export const recibirPago = async (req, res) => {
 
 
                     console.log(" --------> SE HA CAMBIADO EL ESTADO A 1 (PAGADO / PENDIENTE ENVIO)");
+
+                    // --- Buscar datos del pedido y sus productos para enviar comprobante ---
+                    try {
+                        // buscar el pedido por preference_id
+                        const pedidos = await instanciaPedidoCompra.buscarPreferenceID_mercadoPago(preference_id);
+                        const pedido = Array.isArray(pedidos) && pedidos.length > 0 ? pedidos[0] : null;
+
+                        if (pedido) {
+                            // obtener detalles del pedido
+                            const instanciaPedidoDetalle = new PedidoDetalle();
+                            const productos = await instanciaPedidoDetalle.seleccionarPedidosDetallePorID(pedido.id_pedido) || [];
+
+                            const cliente = {
+                                nombre: pedido.nombre_comprador,
+                                email: pedido.email_Comprador,
+                                telefono: pedido.telefono_comprador,
+                            };
+
+                            // seleccionar payment aprobado del merchantOrder (si está disponible en el scope)
+                            const pagoAprobadoObj = (merchantOrder && merchantOrder.payments)
+                                ? merchantOrder.payments.find(p => p.status === 'approved') || merchantOrder.payments[0]
+                                : null;
+
+                            const venta = {
+                                id: pedido.id_pedido,
+                                codigo: pedido.id_pedido,
+                                total: pedido.totalPagado || pedido.totalPagado,
+                                fecha: pedido.fecha_pedido,
+                                medioPago: 'Mercado Pago',
+                                preference_id: preference_id,
+                                merchant_order_id: merchantOrder ? merchantOrder.id : undefined,
+                                pago: pagoAprobadoObj ? {
+                                    id: pagoAprobadoObj.id,
+                                    status: pagoAprobadoObj.status,
+                                    transaction_amount: pagoAprobadoObj.transaction_amount,
+                                    payment_method_id: pagoAprobadoObj.payment_method_id,
+                                    payment_type_id: pagoAprobadoObj.payment_type_id,
+                                    installments: pagoAprobadoObj.installments,
+                                    status_detail: pagoAprobadoObj.status_detail
+                                } : null
+                            };
+
+                            // Llamamos a la función que envía el comprobante por correo
+                            await enviarComprobanteCompraInterno({ cliente, venta, productos, pago: pagoAprobadoObj, merchantOrder });
+                            console.log('Comprobante enviado (intento) para preference_id:', preference_id);
+
+                            // Enviar notificación al dueño con datos completos del cliente y compra
+                            await enviarNotificacionCompraDueno({
+                                cliente: {
+                                    nombre: pedido.nombre_comprador,
+                                    apellidos: pedido.apellidosComprador,
+                                    email: pedido.email_Comprador,
+                                    telefono: pedido.telefono_comprador,
+                                    identificacion: pedido.identificacion_comprador,
+                                    direccion: pedido.direccion_despacho,
+                                    comuna: pedido.comuna,
+                                    region: pedido.regionPais,
+                                    comentarios: pedido.comentarios
+                                },
+                                venta,
+                                productos,
+                                pago: pagoAprobadoObj
+                            });
+                            console.log('Notificación enviada al dueño para preference_id:', preference_id);
+                        } else {
+                            console.warn('No se encontró pedido para preference_id al enviar comprobante:', preference_id);
+                        }
+                    } catch (errComprobante) {
+                        console.error('Error al intentar enviar comprobante tras webhook:', errComprobante);
+                        // No interrumpimos el flujo del webhook: respondemos 200 igualmente.
+                    }
+
                     return res.status(200).json({ received: true });
                     console.log('')
                     console.log('')
@@ -285,3 +357,243 @@ export const recibirPago = async (req, res) => {
         return res.status(500).json({ error: 'Error interno al procesar webhook' });
     }
 };
+
+
+
+async function enviarComprobanteCompraInterno({ cliente, venta, productos }) {
+    const apiKey = process.env.BREVO_API_KEY;
+    if (!apiKey) {
+        console.error("Falta BREVO_API_KEY en .env");
+        return;
+    }
+
+    // Normalizar productos: usar campos que vienen de la DB (tituloProducto, precio_unitario)
+    const filasProductos = productos.map((p) => {
+        const titulo = p.tituloProducto || p.nombre || p.titulo || `Producto ${p.id_producto || ''}`;
+        const precio = Number(p.precio_unitario ?? p.precio ?? p.precioUnitario ?? 0);
+        const cantidad = Number(p.cantidad ?? 1);
+        const subtotal = cantidad * precio;
+        return `
+            <tr>
+                <td>${titulo}</td>
+                <td style="text-align:center;">${cantidad}</td>
+                <td style="text-align:right;">$${precio.toLocaleString('es-CL')}</td>
+                <td style="text-align:right;">$${subtotal.toLocaleString('es-CL')}</td>
+            </tr>
+        `;
+    }).join("");
+
+    const totalTexto = Number(venta.total ?? 0).toLocaleString('es-CL');
+
+    // Información de pago si viene
+    const pago = venta.pago || null;
+
+    const detallesPagoHTML = pago ? `
+        <h3>Detalles de pago</h3>
+        <p>
+            <strong>ID pago:</strong> ${pago.id || '-'}<br/>
+            <strong>Estado:</strong> ${pago.status || '-'}<br/>
+            <strong>Monto:</strong> $${Number(pago.transaction_amount ?? 0).toLocaleString('es-CL')} CLP<br/>
+            <strong>Método:</strong> ${pago.payment_method_id || pago.payment_type_id || '-'}<br/>
+            <strong>Cuotas:</strong> ${pago.installments ?? '-'}<br/>
+            <strong>Detalle:</strong> ${pago.status_detail || '-'}
+        </p>
+    ` : '';
+
+    const merchantOrderLine = venta.merchant_order_id ? `<p><strong>Merchant Order ID:</strong> ${venta.merchant_order_id}</p>` : '';
+
+    try {
+        const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
+            method: "POST",
+            headers: {
+                "api-key": apiKey,
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+                sender: {
+                    name: "Macar Repuestos",
+                    email: "contacto@nativecode.cl",
+                },
+                to: [
+                    { email: cliente.email, name: cliente.nombre },
+                    { email: "contacto@nativecode.cl", name: "NativeCode" },
+                ],
+                replyTo: {
+                    email: "contacto@nativecode.cl",
+                    name: "Soporte Macar Repuestos",
+                },
+                subject: `Comprobante de compra #${venta.codigo || venta.id || ""}`,
+                htmlContent: `
+                    <h2>Gracias por tu compra, ${cliente.nombre}</h2>
+                    <p>Este es el comprobante de tu compra realizada en <strong>Macar Repuestos</strong>.</p>
+
+                    <h3>Datos de la compra</h3>
+                    <p><strong>Código de pedido:</strong> ${venta.codigo || "-"}<br/>
+                    <strong>Método de pago:</strong> ${venta.medioPago || "Mercado Pago"}<br/>
+                    <strong>Fecha:</strong> ${venta.fecha || new Date().toLocaleString('es-CL')}</p>
+                    ${merchantOrderLine}
+
+                    ${detallesPagoHTML}
+
+                    <h3>Detalle de productos</h3>
+                    <table width="100%" border="1" cellspacing="0" cellpadding="8" style="border-collapse:collapse;">
+                        <thead>
+                            <tr>
+                                <th align="left">Producto</th>
+                                <th>Cant.</th>
+                                <th align="right">Precio</th>
+                                <th align="right">Subtotal</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${filasProductos}
+                        </tbody>
+                    </table>
+
+                    <h3 style="text-align:right; margin-top:16px;">
+                        Total pagado: $${totalTexto} CLP
+                    </h3>
+
+                    <p>Ante cualquier duda sobre tu compra, puedes responder a este correo.</p>
+                `,
+            }),
+        });
+
+        const data = await resp.json();
+        if (!resp.ok) {
+            console.error("Error Brevo comprobante:", data);
+        } else {
+            console.log("Comprobante enviado correctamente a:", cliente.email);
+        }
+    } catch (err) {
+        console.error("Error enviando comprobante (Brevo):", err);
+    }
+}
+
+
+// NUEVA FUNCIÓN PARA ENVIAR NOTIFICACIÓN AL DUEÑO DE LA TIENDA
+async function enviarNotificacionCompraDueno({ cliente, venta, productos }) {
+    const apiKey = process.env.BREVO_API_KEY;
+    const CORREO_RECEPTOR = process.env.CORREO_RECEPTOR;
+
+    if (!apiKey) {
+        console.error("Falta BREVO_API_KEY en .env");
+        return;
+    }
+
+    if (!CORREO_RECEPTOR) {
+        console.error("Falta CORREO_RECEPTOR en .env");
+        return;
+    }
+
+    // Normalizar productos: usar campos que vienen de la DB (tituloProducto, precio_unitario)
+    const filasProductos = productos.map((p) => {
+        const titulo = p.tituloProducto || p.nombre || p.titulo || `Producto ${p.id_producto || ''}`;
+        const precio = Number(p.precio_unitario ?? p.precio ?? p.precioUnitario ?? 0);
+        const cantidad = Number(p.cantidad ?? 1);
+        const subtotal = cantidad * precio;
+        return `
+            <tr>
+                <td>${titulo}</td>
+                <td style="text-align:center;">${cantidad}</td>
+                <td style="text-align:right;">$${precio.toLocaleString('es-CL')}</td>
+                <td style="text-align:right;">$${subtotal.toLocaleString('es-CL')}</td>
+            </tr>
+        `;
+    }).join("");
+
+    const totalTexto = Number(venta.total ?? 0).toLocaleString('es-CL');
+
+    // Información de pago si viene
+    const pago = venta.pago || null;
+
+    const detallesPagoHTML = pago ? `
+        <h3>Detalles de pago</h3>
+        <p>
+            <strong>ID pago:</strong> ${pago.id || '-'}<br/>
+            <strong>Estado:</strong> ${pago.status || '-'}<br/>
+            <strong>Monto:</strong> $${Number(pago.transaction_amount ?? 0).toLocaleString('es-CL')} CLP<br/>
+            <strong>Método:</strong> ${pago.payment_method_id || pago.payment_type_id || '-'}<br/>
+            <strong>Cuotas:</strong> ${pago.installments ?? '-'}<br/>
+            <strong>Detalle:</strong> ${pago.status_detail || '-'}
+        </p>
+    ` : '';
+
+    try {
+        const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
+            method: "POST",
+            headers: {
+                "api-key": apiKey,
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+                sender: {
+                    name: "Macar Repuestos",
+                    email: "contacto@nativecode.cl",
+                },
+                to: [
+                    { email: CORREO_RECEPTOR, name: "Dueño Macar Repuestos" },
+                    { email: "contacto@nativecode.cl", name: "NativeCode" },
+                ],
+                replyTo: {
+                    email: "contacto@nativecode.cl",
+                    name: "Soporte Macar Repuestos",
+                },
+                subject: `Nueva compra realizada - Comprobante #${venta.codigo || venta.id || ""}`,
+                htmlContent: `
+                    <h2>Se ha realizado una nueva compra a través de ProSuite.</h2>
+                    <p>Detalles de la compra:</p>
+
+                    <h3>Datos del cliente</h3>
+                    <p>
+                        <strong>Nombre:</strong> ${cliente.nombre}<br/>
+                        <strong>Apellidos:</strong> ${cliente.apellidos}<br/>
+                        <strong>Email:</strong> ${cliente.email}<br/>
+                        <strong>Teléfono:</strong> ${cliente.telefono}<br/>
+                        <strong>Dirección:</strong> ${cliente.direccion}<br/>
+                        <strong>Comuna:</strong> ${cliente.comuna}<br/>
+                        <strong>Región:</strong> ${cliente.region}<br/>
+                        <strong>Comentarios:</strong> ${cliente.comentarios}
+                    </p>
+
+                    <h3>Datos de la compra</h3>
+                    <p><strong>Código de pedido:</strong> ${venta.codigo || "-"}<br/>
+                    <strong>Método de pago:</strong> ${venta.medioPago || "Mercado Pago"}<br/>
+                    <strong>Fecha:</strong> ${venta.fecha || new Date().toLocaleString('es-CL')}</p>
+
+                    ${detallesPagoHTML}
+
+                    <h3>Detalle de productos</h3>
+                    <table width="100%" border="1" cellspacing="0" cellpadding="8" style="border-collapse:collapse;">
+                        <thead>
+                            <tr>
+                                <th align="left">Producto</th>
+                                <th>Cant.</th>
+                                <th align="right">Precio</th>
+                                <th align="right">Subtotal</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${filasProductos}
+                        </tbody>
+                    </table>
+
+                    <h3 style="text-align:right; margin-top:16px;">
+                        Total pagado: $${totalTexto} CLP
+                    </h3>
+
+                    <p>Revise los detalles y proceda con el envío.</p>
+                `,
+            }),
+        });
+
+        const data = await resp.json();
+        if (!resp.ok) {
+            console.error("Error Brevo notificación dueño:", data);
+        } else {
+            console.log("Notificación enviada correctamente al dueño de la tienda.");
+        }
+    } catch (err) {
+        console.error("Error enviando notificación (Brevo):", err);
+    }
+}
